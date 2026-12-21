@@ -29,17 +29,20 @@ import (
 )
 
 func TestBPFKeyLayoutsRemainStable(t *testing.T) {
-	var policy policyV2Value
+	var policy policyV3Value
 	assert.Equal(t, 24, binary.Size(ruleKey{}))
 	assert.Equal(t, 24, binary.Size(connectionKey{}))
-	assert.Equal(t, 16, binary.Size(connectionValue{}))
+	assert.Equal(t, 32, binary.Size(connectionValue{}))
 	assert.Equal(t, 24, binary.Size(fragmentKey{}))
-	assert.Equal(t, 24, binary.Size(policyV2Rule{}))
-	assert.Equal(t, 6168, binary.Size(policyV2Value{}))
+	assert.Equal(t, 16, binary.Size(fragmentValue{}))
+	assert.Equal(t, 24, binary.Size(policyV3Rule{}))
+	assert.Equal(t, 6184, binary.Size(policyV3Value{}))
 	assert.Equal(t, 24, binary.Size(domainPolicyRule{}))
 	assert.Equal(t, 6152, binary.Size(domainPolicyValue{}))
 	assert.Equal(t, uintptr(19), unsafe.Offsetof(policy.UpdateBarrier))
-	assert.Equal(t, uintptr(24), unsafe.Offsetof(policy.Rules))
+	assert.Equal(t, uintptr(28), unsafe.Offsetof(policy.Reserved))
+	assert.Equal(t, uintptr(32), unsafe.Offsetof(policy.TCPIncarnation))
+	assert.Equal(t, uintptr(40), unsafe.Offsetof(policy.Rules))
 }
 
 func TestCompileBPFPolicyAndDomainGrants(t *testing.T) {
