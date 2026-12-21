@@ -5,7 +5,6 @@ package networkacl
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"reflect"
@@ -20,6 +19,8 @@ import (
 type tcpNames struct {
 	byIP  map[netip.Addr]map[string]struct{}
 	count int
+	// Only derived keys actually installed, including a staged replacement.
+	staged map[uint64][]uint32
 }
 
 func (n *tcpNames) observe(grants []persistedDomainGrant) {
@@ -190,56 +191,143 @@ func (u tcpUpdate) retain(direction uint8, peer net.IP, peerPort, localPort uint
 	return action == actionAllow && proxy == wasProxy
 }
 
-// Revalidate before publishing the generation, while this endpoint's TC
-// programs are on the existing update barrier. Never insert a missing key:
-// a new SYN must establish its own path. Rollback goes through applyLocked.
-func (m *Manager) revalidateTCP(old, next persistedEntry, active policyV3Value) error {
-	update, err := newTCPUpdate(old, next)
+// Each of the old and new policies has at most maxTrafficRules rules.
+// Direction is a bitmask so a bidirectional rule still occupies one slot.
+const maxTCPChanges = 2 * maxTrafficRules
+
+type tcpChange struct {
+	Network                                    uint32
+	PeerFirst, PeerLast, LocalFirst, LocalLast uint16
+	Prefix, Directions, Domain, Reserved       uint8
+}
+
+type tcpDelta struct {
+	Count    uint32
+	Defaults uint8
+	Reserved [3]byte
+	Rules    [maxTCPChanges]tcpChange
+}
+
+type tcpDomains [maxTCPChanges / 64]uint64
+
+type tcpCarry struct {
+	From, Through  uint64
+	Path, Reserved uint32
+}
+
+// A change is a reason to consult rule_action, not a grant. Retain the
+// existing name/IP relevance test even for answers past their DNS TTL.
+func (u tcpUpdate) delta() (*tcpDelta, map[uint32]tcpDomains) {
+	d := new(tcpDelta)
+	for _, dir := range []uint8{directionIngress, directionEgress} {
+		if u.previous.ActionFor(dir) != u.next.ActionFor(dir) {
+			d.Defaults |= dir
+		}
+	}
+	peers := make(map[uint32]tcpDomains)
+	scopes := make(map[tcpSelector]uint8)
+	for _, s := range u.changed {
+		dir := s.direction
+		s.direction = 0
+		scopes[s] |= dir
+	}
+	for s, dir := range scopes {
+		i := d.Count
+		r := tcpChange{Directions: dir, PeerFirst: s.peerFirst, PeerLast: s.peerLast, LocalFirst: s.localFirst, LocalLast: s.localLast}
+		if s.network.IsValid() {
+			r.Network = ipv4Value(s.network.Addr().AsSlice())
+			r.Prefix = uint8(s.network.Bits())
+		}
+		if s.domain != "" && u.names != nil && u.names.count <= maxDerivedDomainGrants {
+			r.Domain = 1
+			for addr := range u.names.byIP {
+				if u.names.relevant(addr, s) {
+					ip := ipv4Value(addr.AsSlice())
+					bits := peers[ip]
+					bits[i/64] |= 1 << (i % 64)
+					peers[ip] = bits
+				}
+			}
+		}
+		d.Rules[i] = r
+		d.Count++
+	}
+	return d, peers
+}
+
+func (m *Manager) stageTCPUpdate(old, next persistedEntry) (*tcpUpdate, error) {
+	u, err := newTCPUpdate(old, next)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	blocked, err := m.beginDomainGrantUpdateLocked(old)
-	if err != nil {
-		return err
+	d, peers := u.delta()
+	k := domainPolicyKey{Generation: next.Generation, IfIndex: uint32(next.IfIndex)}
+	if err = m.objects.TCPChanges.Update(&k, d, ebpf.UpdateAny); err != nil {
+		return nil, err
 	}
-	if blocked == nil {
-		return fmt.Errorf("active policy changed before TCP revalidation")
+	if next.tcpNames.staged == nil {
+		next.tcpNames.staged = make(map[uint64][]uint32)
 	}
+	next.tcpNames.staged[k.Generation] = make([]uint32, 0, len(peers))
+	for ip, bits := range peers {
+		k.PeerIP = ip
+		if err = m.objects.TCPDomains.Update(&k, &bits, ebpf.UpdateAny); err != nil {
+			m.clearTCPUpdate(next)
+			return nil, err
+		}
+		next.tcpNames.staged[k.Generation] = append(next.tcpNames.staged[k.Generation], ip)
+	}
+	return &u, nil
+}
+
+func (m *Manager) clearTCPUpdate(entry persistedEntry) {
+	if entry.tcpNames == nil {
+		return
+	}
+	peers, ok := entry.tcpNames.staged[entry.Generation]
+	if !ok {
+		return
+	}
+	k := domainPolicyKey{Generation: entry.Generation, IfIndex: uint32(entry.IfIndex)}
+	_ = m.objects.TCPChanges.Delete(&k)
+	for _, ip := range peers {
+		k.PeerIP = ip
+		_ = m.objects.TCPDomains.Delete(&k)
+	}
+	delete(entry.tcpNames.staged, entry.Generation)
+}
+
+// During the existing post-publication GC, fold this delta for idle flows.
+// TC can already process generation N-1 without this hint. A missing link
+// for an older generation is terminal: a later allow must not undo a revoke.
+func (m *Manager) carryTCP(u *tcpUpdate, k connectionKey, v connectionValue, prev uint64) error {
 	const (
 		direct = 0x01000000
 		proxy  = 0x02000000
 		reply  = 0x03000000
 	)
-	var k connectionKey
-	var v connectionValue
-	// Finish the walk before deleting entries. Removing the iterator's
-	// cursor can restart a hash walk and revisit already updated keys.
-	flows := make(map[connectionKey]connectionValue)
-	connections := m.objects.Connections
-	it := connections.Iterate()
-	for it.Next(&k, &v) {
-		if k.IfIndex == uint32(old.IfIndex) && k.Generation == active.TCPIncarnation && k.Protocol == unix.IPPROTO_TCP {
-			flows[k] = v
-		}
+	if v.PolicyGeneration > prev || (v.Path != direct && v.Path != proxy && v.Path != reply) {
+		return nil
 	}
-	if err := it.Err(); err != nil {
-		return err
-	}
-	for k, v := range flows {
-		direction := directionEgress
-		if v.Path == reply {
-			direction = directionIngress
-		}
-		valid := v.PolicyGeneration == active.Generation && (v.Path == direct || v.Path == proxy || v.Path == reply)
-		if valid && update.retain(direction, uint32IPv4(k.PeerIP), networkPort(k.PeerPort), networkPort(k.SandboxPort), v.Path == proxy) {
-			v.PolicyGeneration = next.Generation
-			err = connections.Update(&k, &v, ebpf.UpdateExist)
-		} else {
-			err = connections.Delete(&k)
-		}
-		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	if v.PolicyGeneration != prev {
+		var c tcpCarry
+		if err := m.objects.TCPCarry.Lookup(&k, &c); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				return nil
+			}
 			return err
 		}
+		if c.From != v.PolicyGeneration || c.Path != v.Path || c.Through != prev {
+			return nil
+		}
 	}
-	return nil
+	direction := directionEgress
+	if v.Path == reply {
+		direction = directionIngress
+	}
+	if !u.retain(direction, uint32IPv4(k.PeerIP), networkPort(k.PeerPort), networkPort(k.SandboxPort), v.Path == proxy) {
+		return nil
+	}
+	c := tcpCarry{From: v.PolicyGeneration, Through: prev + 1, Path: v.Path}
+	return m.objects.TCPCarry.Update(&k, &c, ebpf.UpdateAny)
 }

@@ -228,6 +228,55 @@ struct {
     /* Record the original TCP path and decision epoch. */
 } CONN_V3_MAP SEC(".maps");
 
+/* Only used on selective TCP generation misses. A change describes where
+ * to recheck the current policy, never a permission to start a new flow. */
+#define MAX_CHANGES (2 * MAX_POLICY_RULES)
+struct tcp_change {
+    __be32 network;
+    __u16 peer_first, peer_last, local_first, local_last;
+    __u8 prefix, directions, domain, reserved;
+};
+
+struct tcp_delta {
+    __u32 count;
+    __u8 defaults;
+    __u8 reserved[3];
+    struct tcp_change rules[MAX_CHANGES];
+};
+
+struct tcp_domains {
+    __u64 bits[MAX_CHANGES / 64];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct domain_policy_key);
+    __type(value, struct tcp_delta);
+} TCP_CHANGES SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 262144);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct domain_policy_key);
+    __type(value, struct tcp_domains);
+} TCP_DOMAINS SEC(".maps");
+
+/* GC can certify an idle tuple across multiple updates. Never write a
+ * connection back from userspace: a SYN may already have reused its key. */
+struct tcp_carry {
+    __u64 from, through;
+    __u32 path, reserved;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 131072);
+    __type(key, struct connection_key);
+    __type(value, struct tcp_carry);
+} TCP_CARRY SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
@@ -588,6 +637,68 @@ static __always_inline bool related_icmp(void *l4, void *data_end, struct policy
     return connection_allowed(&key, now, 0, allowed_until);
 }
 
+struct change_context {
+    struct tcp_delta *delta;
+    struct tcp_domains *domains;
+    __be32 peer;
+    __u16 port, local;
+    __u8 direction, changed;
+};
+
+static long check_change(__u32 i, void *opaque)
+{
+    struct change_context *ctx = opaque;
+    volatile __u16 index = i;
+    if (i >= MAX_CHANGES)
+        return 1;
+    /* Keep the bound visible to the verifier after Clang's 32-bit compare. */
+    i = index & (MAX_CHANGES - 1);
+    if (i >= ctx->delta->count)
+        return 1;
+    struct tcp_change *s = &ctx->delta->rules[i];
+    if (!(s->directions & ctx->direction) ||
+        !port_matches(ctx->port, s->peer_first, s->peer_last) ||
+        !port_matches(ctx->local, s->local_first, s->local_last) ||
+        !cidr_matches(ctx->peer, s->network, s->prefix))
+        return 0;
+    if (s->domain && (!ctx->domains || !(ctx->domains->bits[i >> 6] & (1ULL << (i & 63)))))
+        return 0;
+    ctx->changed = 1;
+    return 1;
+}
+
+/* A flow that slept through a withdrawal cannot be revived by a later grant. */
+static __noinline int tcp_changed(struct connection_key *key, struct connection_value *flow,
+                                  __u64 generation, __u8 direction)
+{
+    struct domain_policy_key id = {.ifindex = key->ifindex, .generation = generation};
+    struct tcp_delta *delta = bpf_map_lookup_elem(&TCP_CHANGES, &id);
+    if (!delta || flow->policy_generation >= generation)
+        return -1;
+    struct tcp_carry *carry = bpf_map_lookup_elem(&TCP_CARRY, key);
+    __u64 through = flow->policy_generation;
+    if (carry && carry->from == through && carry->path == flow->path)
+        through = carry->through;
+    /* GC may already have checked this policy while DNS was still valid. */
+    if (through == generation)
+        return 0;
+    if (through != generation - 1)
+        return -1;
+    if (delta->defaults & direction)
+        return 1;
+    id.peer_ip = key->peer_ip;
+    struct change_context ctx = {
+        .delta = delta,
+        .domains = bpf_map_lookup_elem(&TCP_DOMAINS, &id),
+        .peer = key->peer_ip,
+        .port = bpf_ntohs(key->peer_port),
+        .local = bpf_ntohs(key->sandbox_port),
+        .direction = direction,
+    };
+    bpf_loop(MAX_CHANGES, check_change, &ctx, 0);
+    return ctx.changed;
+}
+
 static __always_inline int deliver_tcp(struct __sk_buff *skb, __u8 direction,
                                        struct policy_v3_value *policy, struct connection_key *key,
                                        bool syn, __u64 now, __u64 refresh,
@@ -611,6 +722,13 @@ static __always_inline int deliver_tcp(struct __sk_buff *skb, __u8 direction,
 
     /* DNS selects a path at connect time. Only explicit policy replacement
      * revalidates a live flow; it may continue on the same path, never switch. */
+    if (!syn && next.policy_generation != policy->generation) {
+        int changed = tcp_changed(key, &next, policy->generation, origin);
+        if (changed < 0)
+            return TC_ACT_SHOT;
+        if (!changed)
+            next.policy_generation = policy->generation;
+    }
     if (syn || next.policy_generation != policy->generation) {
         __u32 path;
         result = rule_action(policy, key->ifindex, origin, PROTOCOL_TCP, key->peer_ip,

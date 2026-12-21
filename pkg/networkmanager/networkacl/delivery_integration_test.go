@@ -255,6 +255,9 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 	proxy := TrafficRule{Action: actionAllow, Directions: []uint8{directionEgress}, Protocol: 6, PeerDomain: "api.test", PeerPortFirst: 18080, PeerPortLast: 18080, Proxy: true, Priority: 100}
 	p := Policy{SchemaVersion: 2, Traffic: &TrafficPolicy{Mode: policyModeStateful, EgressDefaultAction: actionDeny, IngressDefaultAction: actionDeny, Rules: []TrafficRule{direct, proxy}}}
 	if backend == aclBackendBPFNAT {
+		t.Run("loaded map", func(t *testing.T) {
+			checkLoadedUpdate(t, f, direct, hits)
+		})
 		t.Run("no node tools on sandbox lifecycle", func(t *testing.T) {
 			t.Setenv("PATH", t.TempDir())
 			require.NoError(t, m.Register(binding, p))
@@ -388,12 +391,49 @@ func testSelectiveDelivery(t *testing.T, backend string) {
 						if !expireFirst {
 							f.setDomainGrants(t, nil)
 						}
+						// The idle socket skips two more publications, without
+						// live DNS grants or intervening traffic to refresh it.
+						for i := 0; i < 2; i++ {
+							allow.Priority++
+							changed := after
+							changed.Rules = []TrafficRule{allow, other, differentDomain, target}
+							f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &changed})
+						}
 						f.assertTCP(t, topo.remoteAliasIP, 18080, true)
 						f.assertTCP(t, topo.remoteIP, 18080, false)
 					}, true)
 				})
 			}
 		}
+	})
+	t.Run("idle TCP outlives DNS after priority change", func(t *testing.T) {
+		require.NoError(t, m.Register(binding, p))
+		defer m.Remove(binding.SandboxID)
+		f.setDomainGrants(t, []persistedDomainGrant{{RuleIndex: 1, Question: "api.test", IP: topo.remoteIP.String(), ExpiresAt: time.Now().Add(time.Minute).UnixNano()}})
+		f.assertActiveTCP(t, func() {
+			require.Len(t, hits, 1)
+			<-hits
+			changed := proxy
+			changed.Priority++
+			next := *p.Traffic
+			next.Rules = []TrafficRule{direct, changed}
+			f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &next})
+			f.setDomainGrants(t, nil)
+		}, true)
+	})
+	t.Run("regrant does not restore idle TCP", func(t *testing.T) {
+		open := *p.Traffic
+		open.Rules = []TrafficRule{direct, proxy}
+		closed := open
+		closed.Rules = []TrafficRule{proxy}
+		before := Policy{SchemaVersion: 2, Traffic: &open}
+		require.NoError(t, m.Register(binding, before))
+		defer m.Remove(binding.SandboxID)
+		f.assertActiveTCPInvalidated(t, func() {
+			f.setPolicy(t, Policy{SchemaVersion: 2, Traffic: &closed})
+			f.setPolicy(t, before)
+		})
+		f.assertTCP(t, topo.remoteIP, 18080, true)
 	})
 	t.Run("revoke or switch paths after DNS expiry", func(t *testing.T) {
 		for _, change := range []string{"deny", "direct-to-proxy", "proxy-to-direct"} {

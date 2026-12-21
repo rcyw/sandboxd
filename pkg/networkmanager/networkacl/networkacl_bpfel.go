@@ -72,6 +72,9 @@ type networkaclMapSpecs struct {
 	POLICY_MAP     *ebpf.MapSpec `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.MapSpec `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.MapSpec `ebpf:"RULE_MAP"`
+	TCP_CARRY      *ebpf.MapSpec `ebpf:"TCP_CARRY"`
+	TCP_CHANGES    *ebpf.MapSpec `ebpf:"TCP_CHANGES"`
+	TCP_DOMAINS    *ebpf.MapSpec `ebpf:"TCP_DOMAINS"`
 }
 
 // networkaclObjects contains all objects after they have been loaded into the kernel.
@@ -101,6 +104,9 @@ type networkaclMaps struct {
 	POLICY_MAP     *ebpf.Map `ebpf:"POLICY_MAP"`
 	POLICY_V3MAP   *ebpf.Map `ebpf:"POLICY_V3_MAP"`
 	RULE_MAP       *ebpf.Map `ebpf:"RULE_MAP"`
+	TCP_CARRY      *ebpf.Map `ebpf:"TCP_CARRY"`
+	TCP_CHANGES    *ebpf.Map `ebpf:"TCP_CHANGES"`
+	TCP_DOMAINS    *ebpf.Map `ebpf:"TCP_DOMAINS"`
 }
 
 func (m *networkaclMaps) Close() error {
@@ -113,6 +119,9 @@ func (m *networkaclMaps) Close() error {
 		m.POLICY_MAP,
 		m.POLICY_V3MAP,
 		m.RULE_MAP,
+		m.TCP_CARRY,
+		m.TCP_CHANGES,
+		m.TCP_DOMAINS,
 	)
 }
 

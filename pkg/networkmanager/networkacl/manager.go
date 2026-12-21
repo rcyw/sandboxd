@@ -102,6 +102,9 @@ type bpfObjects struct {
 	Policies       *ebpf.Map     `ebpf:"POLICY_V3_MAP"`
 	DomainPolicies *ebpf.Map     `ebpf:"DOMAIN_V3_MAP"`
 	Connections    *ebpf.Map     `ebpf:"CONN_V3_MAP"`
+	TCPChanges     *ebpf.Map     `ebpf:"TCP_CHANGES"`
+	TCPDomains     *ebpf.Map     `ebpf:"TCP_DOMAINS"`
+	TCPCarry       *ebpf.Map     `ebpf:"TCP_CARRY"`
 	Fragments      *ebpf.Map     `ebpf:"FRAGMENT_V3_MAP"`
 	Config         *ebpf.Map     `ebpf:"CONFIG_MAP"`
 }
@@ -110,7 +113,7 @@ func (o *bpfObjects) close() error {
 	return errors.Join(closeProgram(o.ManagedOut), closeProgram(o.ManagedIn), closeMap(o.DeliveryDrops), closeProgram(o.EgressProgram), closeProgram(o.IngressProgram),
 		closeMap(o.LegacyPolicies), closeMap(o.LegacyRules), closeMap(o.Policies),
 		closeMap(o.DomainPolicies), closeMap(o.Connections), closeMap(o.Fragments),
-		closeMap(o.Config))
+		closeMap(o.TCPChanges), closeMap(o.TCPDomains), closeMap(o.TCPCarry), closeMap(o.Config))
 }
 
 func closeProgram(program *ebpf.Program) error {
@@ -799,6 +802,7 @@ func (m *Manager) cleanupKernel(entry persistedEntry) error {
 	if m.iptables != nil {
 		return m.iptables.cleanup(entry)
 	}
+	m.clearTCPUpdate(entry)
 
 	return errors.Join(
 		m.removePolicyMapLocked(entry.IfIndex),
@@ -827,6 +831,7 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		if err := m.removePolicyMapLocked(old.IfIndex); err != nil {
 			return err
 		}
+		m.clearTCPUpdate(old)
 		if err := m.detachLocked(old); err != nil {
 			// SetPolicy restores the previous map and both filters on error.
 			return fmt.Errorf("detach cleared network ACL from %s: %w", old.HostVeth, err)
@@ -903,6 +908,7 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 			return err
 		}
 	}
+	var delta *tcpUpdate
 	if policyAlreadyActive {
 		// Domain policies use generation-scoped keys, so populate the complete
 		// next generation while both directions still consult the old policy.
@@ -919,11 +925,16 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 		if mode == replacePolicy && active.DNSEpoch != 0 && value.DNSEpoch != 0 &&
 			active.TCPIncarnation == value.TCPIncarnation && active.Generation == old.Generation {
-			if err := m.revalidateTCP(old, next, active); err != nil {
-				return errors.Join(fmt.Errorf("revalidate selective TCP: %w", err), m.applyDomainGrantsLocked(next, empty))
+			var err error
+			delta, err = m.stageTCPUpdate(old, next)
+			if err != nil {
+				return errors.Join(fmt.Errorf("stage selective TCP changes: %w", err), m.applyDomainGrantsLocked(next, empty))
 			}
 		}
 		if err := m.objects.Policies.Update(&key, &value, ebpf.UpdateAny); err != nil {
+			if delta != nil {
+				m.clearTCPUpdate(next)
+			}
 			cleanupErr := m.applyDomainGrantsLocked(next, empty)
 			return errors.Join(
 				fmt.Errorf("activate network ACL generation %d: %w", next.Generation, err),
@@ -932,6 +943,7 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		}
 	}
 	if previousGeneration != 0 && previousGeneration != next.Generation {
+		m.clearTCPUpdate(old)
 		if err := m.deleteRulesLocked(previousIfIndex, previousGeneration); err != nil {
 			logrus.Warnf("delete old network ACL generation %d for %s: %v", previousGeneration, next.IP, err)
 		}
@@ -941,7 +953,7 @@ func (m *Manager) applyLocked(old, next persistedEntry, mode applyMode) error {
 		if active.TCPIncarnation != value.TCPIncarnation {
 			retiredTCP = active.TCPIncarnation
 		}
-		if err := m.deleteDynamicStateLocked(previousIfIndex, previousGeneration, retiredTCP); err != nil {
+		if err := m.collectDynamicState(previousIfIndex, previousGeneration, retiredTCP, value.TCPIncarnation, delta); err != nil {
 			logrus.Warnf("delete old network ACL state generation %d for %s: %v", previousGeneration, next.IP, err)
 		}
 	}
@@ -1068,28 +1080,48 @@ func (m *Manager) deleteRulesLocked(ifindex int, generation uint64) error {
 }
 
 func (m *Manager) deleteDynamicStateLocked(ifindex int, generation, retiredTCP uint64) error {
+	return m.collectDynamicState(ifindex, generation, retiredTCP, 0, nil)
+}
+
+func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activeTCP uint64, delta *tcpUpdate) error {
 	if ifindex == 0 {
 		return nil
 	}
 	var errs []error
 	connections := m.objects.Connections.Iterate()
-	var connection connectionKey
+	var connection, pending connectionKey
 	var connectionState connectionValue
-	for connections.Next(&connection, &connectionState) {
+	var remove bool
+	for {
+		// Advance before deleting the cursor. Otherwise GET_NEXT_KEY restarts
+		// at the first key and can exhaust the iterator on a busy node.
+		more := connections.Next(&connection, &connectionState)
+		if remove {
+			if err := m.objects.Connections.Delete(&pending); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, err)
+			}
+			remove = false
+		}
+		if !more {
+			break
+		}
 		if connection.IfIndex != uint32(ifindex) {
 			continue
 		}
 		owner := generation
 		if connectionState.Path != 0 {
+			if delta != nil && connection.Generation == activeTCP && connection.Protocol == unix.IPPROTO_TCP {
+				if err := m.carryTCP(delta, connection, connectionState, generation); err != nil && len(errs) == 0 {
+					errs = append(errs, fmt.Errorf("track idle TCP continuity: %w", err))
+				}
+				continue
+			}
 			owner = retiredTCP
 		}
 		if generation != 0 && (owner == 0 || connection.Generation != owner) {
 			continue
 		}
-		candidate := connection
-		if err := m.objects.Connections.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
+		pending, remove = connection, true
 	}
 	if err := connections.Err(); err != nil {
 		errs = append(errs, err)

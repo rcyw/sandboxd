@@ -957,6 +957,8 @@ func TestACLConformanceHelper(t *testing.T) {
 		runACLUDPReverseSession(t, address, size)
 	case "tcp-session":
 		runACLTCPInvalidationSession(t, address, size)
+	case "tcp-latency":
+		runTCPLatency(t, address)
 	default:
 		t.Fatalf("unknown ACL helper mode %q", mode)
 	}
