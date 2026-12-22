@@ -17,7 +17,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +46,7 @@ const (
 
 type Config struct {
 	SelectiveEgressPort                uint16
+	BridgeControlPort                  uint16
 	TrustedLocalEndpoints              []string
 	BridgeName                         string
 	Backend                            string
@@ -251,16 +254,17 @@ const (
 )
 
 type Manager struct {
-	steering    *steering
-	closeMu     sync.Mutex
-	mu          sync.RWMutex
-	operations  map[string]*entryOperation
-	persistMu   sync.Mutex
-	durable     map[string]persistedEntry
-	qdiscMu     sync.Mutex
-	lifecycleMu contextlock.RWMutex
-	closed      bool
-	removals    map[string]*removal
+	steering      *steering
+	controlBridge int
+	closeMu       sync.Mutex
+	mu            sync.RWMutex
+	operations    map[string]*entryOperation
+	persistMu     sync.Mutex
+	durable       map[string]persistedEntry
+	qdiscMu       sync.Mutex
+	lifecycleMu   contextlock.RWMutex
+	closed        bool
+	removals      map[string]*removal
 
 	store         store.DbStore
 	bridgeIP      net.IP
@@ -305,7 +309,11 @@ func New(config Config) (*Manager, error) {
 	var endpoints []netip.AddrPort
 	if config.SelectiveEgressPort != 0 {
 		var err error
-		endpoints, err = localEndpoints(config.TrustedLocalEndpoints, config.SelectiveEgressPort)
+		trusted := config.TrustedLocalEndpoints
+		if config.BridgeControlPort != 0 {
+			trusted = append(slices.Clone(trusted), fmt.Sprintf("%s:%d", bridgeIP, config.BridgeControlPort))
+		}
+		endpoints, err = localEndpoints(trusted, config.SelectiveEgressPort)
 		if err != nil {
 			return nil, err
 		}
@@ -314,6 +322,9 @@ func New(config Config) (*Manager, error) {
 		if err := manager.disableSteering(config.BridgeName); err != nil {
 			return nil, err
 		}
+	}
+	if err := manager.configureControl(config.BridgeName, config.BridgeControlPort, config.SelectiveEgressPort); err != nil {
+		return nil, fmt.Errorf("initialize bridge control: %w", err)
 	}
 	switch backend {
 	case aclBackendIPTables:
@@ -372,9 +383,10 @@ func New(config Config) (*Manager, error) {
 		)
 	}
 	if config.SelectiveEgressPort != 0 {
-		manager.steering = &steering{broute: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
+		manager.steering = &steering{bridgeOnly: manager.controlBridge != 0, useIPTables: manager.iptables != nil, db: config.Store, port: config.SelectiveEgressPort, bridge: config.BridgeName, gateway: bridgeIP.String(), local: endpoints}
 		if manager.iptables != nil {
 			manager.iptables.steering = manager.steering
+			manager.iptables.syncPort = manager.syncDeliveryPort
 		}
 		if err := manager.steering.install(); err != nil {
 			if manager.dns != nil {
@@ -383,7 +395,7 @@ func New(config Config) (*Manager, error) {
 			return nil, fmt.Errorf("initialize selective delivery: %w", err)
 		}
 		manager.steering.healthy.Store(manager.steering.probe())
-		manager.grantWG.Go(func() { manager.steering.monitor(manager.grantStop) })
+		manager.grantWG.Go(manager.monitorSteering)
 	}
 	manager.grantWG.Add(1)
 	go manager.sweepDomainGrants()
@@ -558,6 +570,19 @@ func (m *Manager) RestoreRetainingContext(ctx context.Context, active map[string
 		}
 		m.sourceIndex[entry.IP] = sandboxID
 	}
+	if m.controlBridge != 0 {
+		var batch strings.Builder
+		batch.WriteString("flush set ip sd_control sources\n")
+		for ip := range m.sourceIndex {
+			fmt.Fprintf(&batch, "add element ip sd_control sources { %s }\n", ip)
+		}
+		m.mu.Unlock()
+		err := nft(batch.String())
+		m.mu.Lock()
+		if err != nil {
+			return fmt.Errorf("restore bridge control sources: %w", err)
+		}
+	}
 	if err := m.persistLocked(); err != nil {
 		return fmt.Errorf("persist restored network ACL state: %w", err)
 	}
@@ -576,6 +601,12 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 	link, err := netlink.LinkByName(binding.HostVeth)
 	if err != nil {
 		return fmt.Errorf("find host endpoint %s: %w", binding.HostVeth, err)
+	}
+	if m.controlBridge != 0 {
+		bridge, err := netlink.LinkByIndex(m.controlBridge)
+		if err != nil || link.Attrs().MasterIndex != m.controlBridge || !bridgeAddress(bridge, m.bridgeIP.String()) {
+			return fmt.Errorf("bridge control unavailable: %w", errord.ErrFailedPrecondition)
+		}
 	}
 	// Reserve all endpoint identities before crossing either the durable or kernel
 	// barrier. No index lock is held while a prior orphan is reclaimed.
@@ -641,6 +672,9 @@ func (m *Manager) Register(binding Binding, policy Policy) error {
 		}
 		if err == nil {
 			err = m.applyLocked(persistedEntry{}, entry, reconcileEndpoint)
+		}
+		if err == nil && m.controlBridge != 0 {
+			err = controlSource(entry.IP, false)
 		}
 		if err != nil {
 			return errors.Join(err, m.removeEntry(binding.SandboxID, entry))
@@ -1056,27 +1090,41 @@ func (m *Manager) writeRulesLocked(entry persistedEntry) error {
 	return nil
 }
 
+// Advance before deleting the cursor. Otherwise GET_NEXT_KEY restarts at the
+// first key and can exhaust the iterator on a busy node. Keep only one key.
+func deleteMatching[K, V any](table *ebpf.Map, match func(*K, *V) bool) error {
+	it := table.Iterate()
+	var key, pending K
+	var value V
+	var errs []error
+	var remove bool
+	for {
+		more := it.Next(&key, &value)
+		if remove {
+			if err := table.Delete(&pending); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		if !more {
+			if err := it.Err(); err != nil {
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		}
+		remove = match(&key, &value)
+		if remove {
+			pending = key
+		}
+	}
+}
+
 func (m *Manager) deleteRulesLocked(ifindex int, generation uint64) error {
 	if ifindex == 0 {
 		return nil
 	}
-	iterator := m.objects.LegacyRules.Iterate()
-	var key ruleKey
-	var value uint8
-	var errs []error
-	for iterator.Next(&key, &value) {
-		if key.IfIndex != uint32(ifindex) || (generation != 0 && key.Generation != generation) {
-			continue
-		}
-		candidate := key
-		if err := m.objects.LegacyRules.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := iterator.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return deleteMatching(m.objects.LegacyRules, func(k *ruleKey, _ *uint8) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
 }
 
 func (m *Manager) deleteDynamicStateLocked(ifindex int, generation, retiredTCP uint64) error {
@@ -1087,76 +1135,30 @@ func (m *Manager) collectDynamicState(ifindex int, generation, retiredTCP, activ
 	if ifindex == 0 {
 		return nil
 	}
-	var errs []error
-	connections := m.objects.Connections.Iterate()
-	var connection, pending connectionKey
-	var connectionState connectionValue
-	var remove bool
-	for {
-		// Advance before deleting the cursor. Otherwise GET_NEXT_KEY restarts
-		// at the first key and can exhaust the iterator on a busy node.
-		more := connections.Next(&connection, &connectionState)
-		if remove {
-			if err := m.objects.Connections.Delete(&pending); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-				errs = append(errs, err)
-			}
-			remove = false
-		}
-		if !more {
-			break
-		}
-		if connection.IfIndex != uint32(ifindex) {
-			continue
+	var carryErr error
+	connections := deleteMatching(m.objects.Connections, func(k *connectionKey, v *connectionValue) bool {
+		if k.IfIndex != uint32(ifindex) {
+			return false
 		}
 		owner := generation
-		if connectionState.Path != 0 {
-			if delta != nil && connection.Generation == activeTCP && connection.Protocol == unix.IPPROTO_TCP {
-				if err := m.carryTCP(delta, connection, connectionState, generation); err != nil && len(errs) == 0 {
-					errs = append(errs, fmt.Errorf("track idle TCP continuity: %w", err))
+		if v.Path != 0 {
+			if delta != nil && k.Generation == activeTCP && k.Protocol == unix.IPPROTO_TCP {
+				if err := m.carryTCP(delta, *k, *v, generation); err != nil && carryErr == nil {
+					carryErr = fmt.Errorf("track idle TCP continuity: %w", err)
 				}
-				continue
+				return false
 			}
 			owner = retiredTCP
 		}
-		if generation != 0 && (owner == 0 || connection.Generation != owner) {
-			continue
-		}
-		pending, remove = connection, true
-	}
-	if err := connections.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	fragments := m.objects.Fragments.Iterate()
-	var fragment fragmentKey
-	var fragmentState fragmentValue
-	for fragments.Next(&fragment, &fragmentState) {
-		if fragment.IfIndex != uint32(ifindex) || (generation != 0 && fragment.Generation != generation) {
-			continue
-		}
-		candidate := fragment
-		if err := m.objects.Fragments.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := fragments.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	domains := m.objects.DomainPolicies.Iterate()
-	var domain domainPolicyKey
-	var domainValue domainPolicyValue
-	for domains.Next(&domain, &domainValue) {
-		if domain.IfIndex != uint32(ifindex) || (generation != 0 && domain.Generation != generation) {
-			continue
-		}
-		candidate := domain
-		if err := m.objects.DomainPolicies.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := domains.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+		return generation == 0 || (owner != 0 && k.Generation == owner)
+	})
+	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, _ *fragmentValue) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
+	domains := deleteMatching(m.objects.DomainPolicies, func(k *domainPolicyKey, _ *domainPolicyValue) bool {
+		return k.IfIndex == uint32(ifindex) && (generation == 0 || k.Generation == generation)
+	})
+	return errors.Join(carryErr, connections, fragments, domains)
 }
 
 func (m *Manager) removePolicyMapLocked(ifindex int) error {
@@ -1212,12 +1214,12 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 		out, in = m.objects.ManagedOut, m.objects.ManagedIn
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle,
-		"sd_acl_out", out); err != nil {
+		"sd_acl_out", out, false); err != nil {
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
 	}
 	if err := m.attachOneLocked(link, netlink.HANDLE_MIN_EGRESS, egressHandle,
-		"sd_acl_in", in); err != nil {
+		"sd_acl_in", in, false); err != nil {
 		_ = m.detachOneLocked(link, netlink.HANDLE_MIN_INGRESS, ingressHandle, "sd_acl_out")
 		_ = m.removeOwnedQdiscLocked(link)
 		return err
@@ -1225,17 +1227,30 @@ func (m *Manager) attachLocked(entry persistedEntry) error {
 	return nil
 }
 
-func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program) error {
-	created, err := ensureClsact(link)
-	if err != nil {
+func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint16, name string, program *ebpf.Program, repair bool) error {
+	wantedHandle := netlink.MakeHandle(0, handle)
+	install := netlink.FilterReplace
+	if repair {
+		// Policy updates use pinned maps. Never replace a live program in
+		// the readiness loop, even if another owner races the check.
+		filters, err := netlink.FilterList(link, parent)
+		if err != nil {
+			return err
+		}
+		for _, f := range filters {
+			if f.Attrs().Priority != filterPriority || f.Attrs().Handle != wantedHandle {
+				continue
+			}
+			if bpf, ok := f.(*netlink.BpfFilter); ok && bpf.Name == name && bpf.DirectAction {
+				return nil
+			}
+			return fmt.Errorf("conflicting %s filter on %s", name, link.Attrs().Name)
+		}
+		install = netlink.FilterAdd
+	}
+	if _, err := m.ensureEndpointClsact(link); err != nil {
 		return err
 	}
-	if created {
-		m.qdiscMu.Lock()
-		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
-		m.qdiscMu.Unlock()
-	}
-	wantedHandle := netlink.MakeHandle(0, handle)
 	filter := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: link.Attrs().Index,
@@ -1246,7 +1261,7 @@ func (m *Manager) attachOneLocked(link netlink.Link, parent uint32, handle uint1
 		},
 		Fd: program.FD(), Name: name, DirectAction: true,
 	}
-	if err := netlink.FilterReplace(filter); err != nil {
+	if err := install(filter); err != nil {
 		return fmt.Errorf("attach %s to %s: %w", name, link.Attrs().Name, err)
 	}
 	return nil
@@ -1311,6 +1326,20 @@ func ensureClsact(link netlink.Link) (bool, error) {
 		return false, fmt.Errorf("add clsact to %s: %w", link.Attrs().Name, err)
 	}
 	return true, nil
+}
+
+func (m *Manager) ensureEndpointClsact(link netlink.Link) (bool, error) {
+	created, err := ensureClsact(link)
+	if err != nil {
+		return false, err
+	}
+	m.qdiscMu.Lock()
+	defer m.qdiscMu.Unlock()
+	if created {
+		m.ownedQdiscs[link.Attrs().Index] = struct{}{}
+	}
+	_, owned := m.ownedQdiscs[link.Attrs().Index]
+	return owned, nil
 }
 
 func (m *Manager) removeOwnedQdiscLocked(link netlink.Link) error {
@@ -1570,6 +1599,60 @@ func deduplicateDomainGrants(grants []persistedDomainGrant) []persistedDomainGra
 	return out
 }
 
+// A renewal must preserve every effective rule, including other names sharing
+// an IP. Zero marks a gap (the previous grant expired) or a material change.
+func renewalDeadline(previous, next map[domainPolicyKey]domainPolicyValue) uint64 {
+	if len(previous) == 0 || len(previous) != len(next) {
+		return 0
+	}
+	deadline := ^uint64(0)
+	for key, old := range previous {
+		value, ok := next[key]
+		if !ok || value.RuleCount != old.RuleCount {
+			return 0
+		}
+		for i := range old.RuleCount {
+			a, b := old.Rules[i], value.Rules[i]
+			if a.ExpiresAt == 0 || b.ExpiresAt < a.ExpiresAt {
+				return 0
+			}
+			deadline = min(deadline, a.ExpiresAt)
+			a.ExpiresAt = b.ExpiresAt
+			if a != b {
+				return 0
+			}
+		}
+	}
+	return deadline
+}
+
+// Only extend live entries on an active, healthy endpoint. If an update fails
+// or races expiry, use the full barrier/cleanup path to reconcile all keys.
+func (m *Manager) renewDomainGrants(entry persistedEntry, previous, next map[domainPolicyKey]domainPolicyValue) bool {
+	deadline := renewalDeadline(previous, next)
+	if deadline == 0 {
+		return false
+	}
+	var active policyV3Value
+	if err := m.objects.Policies.Lookup(uint32(entry.IfIndex), &active); err != nil ||
+		active.Generation != entry.Generation || active.UpdateBarrier != 0 {
+		return false
+	}
+	now, err := monotonicNanoseconds()
+	if err != nil || now >= deadline {
+		return false
+	}
+	for key, value := range next {
+		if value != previous[key] {
+			if err := m.objects.DomainPolicies.Update(&key, &value, ebpf.UpdateExist); err != nil {
+				return false
+			}
+		}
+	}
+	now, err = monotonicNanoseconds()
+	return err == nil && now < deadline
+}
+
 func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (returnErr error) {
 	next.tcpNames.observe(next.DomainGrants)
 	if m.iptables != nil {
@@ -1587,6 +1670,9 @@ func (m *Manager) applyDomainGrantsLocked(previous, next persistedEntry) (return
 	nextValues, err := compileDomainPoliciesAt(next, wallNow, monotonicNow, false)
 	if err != nil {
 		return err
+	}
+	if m.renewDomainGrants(next, previousValues, nextValues) {
+		return nil
 	}
 	originalPolicy, err := m.beginDomainGrantUpdateLocked(next)
 	if err != nil {
@@ -1818,53 +1904,26 @@ func (m *Manager) deleteConnectionsForPeersLocked(ifindex int, generation uint64
 	if len(peers) == 0 || ifindex == 0 {
 		return nil
 	}
-	iterator := m.objects.Connections.Iterate()
-	var key connectionKey
-	var connectionState connectionValue
-	var errs []error
-	for iterator.Next(&key, &connectionState) {
-		if key.IfIndex != uint32(ifindex) || key.Generation != generation {
-			continue
-		}
+	connections := deleteMatching(m.objects.Connections, func(k *connectionKey, v *connectionValue) bool {
 		// Selective TCP keeps its path until a policy change or a new SYN.
-		if connectionState.Path != 0 {
-			continue
+		if k.IfIndex != uint32(ifindex) || k.Generation != generation || v.Path != 0 {
+			return false
 		}
-		if _, changed := peers[key.PeerIP]; !changed {
-			continue
+		_, changed := peers[k.PeerIP]
+		return changed
+	})
+	fragments := deleteMatching(m.objects.Fragments, func(k *fragmentKey, v *fragmentValue) bool {
+		if k.IfIndex != uint32(ifindex) || k.Generation != generation {
+			return false
 		}
-		candidate := key
-		if err := m.objects.Connections.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
+		if k.Protocol == unix.IPPROTO_TCP && v.DNSEpoch != 0 {
+			return false // Same lifetime as the selective TCP path, bounded by fragment timeout.
 		}
-	}
-	if err := iterator.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	fragments := m.objects.Fragments.Iterate()
-	var fragment fragmentKey
-	var fragmentState fragmentValue
-	for fragments.Next(&fragment, &fragmentState) {
-		if fragment.IfIndex != uint32(ifindex) || fragment.Generation != generation {
-			continue
-		}
-		if fragment.Protocol == 6 && fragmentState.DNSEpoch != 0 {
-			continue // Same lifetime as the selective TCP path, bounded by fragment timeout.
-		}
-		_, sourceChanged := peers[fragment.SourceIP]
-		_, destinationChanged := peers[fragment.DestinationIP]
-		if !sourceChanged && !destinationChanged {
-			continue
-		}
-		candidate := fragment
-		if err := m.objects.Fragments.Delete(&candidate); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := fragments.Err(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+		_, sourceChanged := peers[k.SourceIP]
+		_, destinationChanged := peers[k.DestinationIP]
+		return sourceChanged || destinationChanged
+	})
+	return errors.Join(connections, fragments)
 }
 
 func (m *Manager) Close() error {

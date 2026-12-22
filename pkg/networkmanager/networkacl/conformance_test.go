@@ -959,6 +959,8 @@ func TestACLConformanceHelper(t *testing.T) {
 		runACLTCPInvalidationSession(t, address, size)
 	case "tcp-latency":
 		runTCPLatency(t, address)
+	case "dns-query":
+		runACLQuery(t, address)
 	default:
 		t.Fatalf("unknown ACL helper mode %q", mode)
 	}
