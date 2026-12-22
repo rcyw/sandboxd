@@ -23,7 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Reserved by the node, never supplied by the sandbox policy. TC owns bits
+// Reserved by the node, never supplied by the sandbox policy. TC or mangle owns bits
 // 24-26; only a successful TPROXY lookup sets bit 26 in PREROUTING.
 const (
 	deliveryTable    = 31901
@@ -34,13 +34,15 @@ const (
 )
 
 type steering struct {
-	db      store.DbStore
-	port    uint16
-	bridge  string
-	gateway string
-	local   []netip.AddrPort
-	ifIndex uint32
-	healthy atomic.Bool
+	db          store.DbStore
+	port        uint16
+	bridge      string
+	gateway     string
+	local       []netip.AddrPort
+	ifIndex     uint32
+	healthy     atomic.Bool
+	useIPTables bool
+	bridgeOnly  bool
 }
 
 var linkName = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
@@ -90,39 +92,59 @@ func localEndpoints(raw []string, listener uint16) ([]netip.AddrPort, error) {
 	return endpoints, nil
 }
 
+func (s *steering) target() string {
+	host := ""
+	if s.bridgeOnly {
+		host = s.gateway
+	}
+	return host + ":" + strconv.Itoa(int(s.port))
+}
+
 func (s *steering) rules() string {
 	var reserved, direct strings.Builder
+	source := fmt.Sprintf("iifname %q", s.bridge)
+	priority := "mangle"
+	if s.useIPTables {
+		// Classify in iptables mangle first, before destination NAT.
+		priority = "mangle + 1"
+	}
+	// TC redirects enrolled IPv4 traffic to the master before L2 switching.
+	// Block routed forwarding back to the same bridge for marked paths only.
 	for _, ep := range s.local {
 		// A conflicting PROXY selection must neither reach the listener nor
 		// silently become a direct connection to a node service.
-		fmt.Fprintf(&reserved, "add rule ip sd_delivery pre iifname %q ip daddr %s tcp dport %d meta mark & 0x07000000 == 0x02000000 counter drop\n", s.bridge, ep.Addr(), ep.Port())
-		fmt.Fprintf(&direct, "add rule ip sd_delivery input iifname %q ip daddr %s tcp dport %d meta mark & 0x07000000 == 0x01000000 counter accept\n", s.bridge, ep.Addr(), ep.Port())
+		fmt.Fprintf(&reserved, "add rule ip sd_delivery pre %s ip daddr %s tcp dport %d meta mark & 0x07000000 == 0x02000000 counter drop\n", source, ep.Addr(), ep.Port())
+		fmt.Fprintf(&direct, "add rule ip sd_delivery input %s ip daddr %s tcp dport %d meta mark & 0x07000000 == 0x01000000 counter accept\n", source, ep.Addr(), ep.Port())
 	}
-	return fmt.Sprintf(`create table bridge sd_delivery { comment "sandboxd selective v1"; }
-add chain bridge sd_delivery lateral { type filter hook forward priority -310; policy accept; }
-add rule bridge sd_delivery lateral meta ibrname "%[1]s" ether type ip meta mark & 0x07000000 != 0 counter drop
-create table ip sd_delivery { comment "sandboxd selective v1"; }
-add chain ip sd_delivery pre { type filter hook prerouting priority mangle; policy accept; }
-%[4]sadd rule ip sd_delivery pre iifname "%[1]s" meta mark & 0x07000000 == 0x02000000 meta l4proto tcp tproxy to :%[2]d meta mark set meta mark | 0x04000000 counter accept
-add rule ip sd_delivery pre iifname "%[1]s" meta mark & 0x07000000 == 0x02000000 counter drop
+	return fmt.Sprintf(`create table ip sd_delivery { comment "sandboxd selective v1"; }
+add chain ip sd_delivery pre { type filter hook prerouting priority %[7]s; policy accept; }
+%[4]sadd rule ip sd_delivery pre %[6]s meta mark & 0x07000000 == 0x02000000 meta l4proto tcp tproxy to %[2]s meta mark set meta mark | 0x04000000 counter accept
+add rule ip sd_delivery pre %[6]s meta mark & 0x07000000 == 0x02000000 counter drop
 add chain ip sd_delivery forward { type filter hook forward priority -10; policy accept; }
-add rule ip sd_delivery forward iifname "%[1]s" meta mark & 0x03000000 == 0x02000000 counter drop
+add rule ip sd_delivery forward %[6]s meta mark & 0x03000000 == 0x02000000 counter drop
+add rule ip sd_delivery forward %[6]s oifname "%[1]s" meta mark & 0x07000000 != 0 counter drop
 add chain ip sd_delivery input { type filter hook input priority -10; policy accept; }
-add rule ip sd_delivery input iifname "%[1]s" ip daddr %[3]s meta l4proto { tcp, udp } th dport 53 meta mark & 0x07000000 == 0x01000000 accept
-%[5]sadd rule ip sd_delivery input iifname "%[1]s" meta mark & 0x07000000 { 0x01000000, 0x02000000 } counter drop
-`, s.bridge, s.port, s.gateway, reserved.String(), direct.String())
+add rule ip sd_delivery input %[6]s ip daddr %[3]s meta l4proto { tcp, udp } th dport 53 meta mark & 0x07000000 == 0x01000000 accept
+%[5]sadd rule ip sd_delivery input %[6]s meta mark & 0x07000000 { 0x01000000, 0x02000000 } counter drop
+`, s.bridge, s.target(), s.gateway, reserved.String(), direct.String(), source, priority)
 }
 
 // If PREROUTING is missing, or its route disappears, neither a pending
 // nor a delivered proxy mark may fall through to the main routing table.
 func (s *steering) fallback(action string) error {
-	_, err := runNetworkTool("", "ip", "-4", "rule", action, "priority", strconv.Itoa(deliveryPriority+1), "iif", s.bridge, "fwmark", "0x02000000/0x03000000", "prohibit")
+	args := []string{"-4", "rule", action, "priority", strconv.Itoa(deliveryPriority + 1)}
+	if !s.useIPTables {
+		args = append(args, "iif", s.bridge)
+	}
+	_, err := runNetworkTool("", "ip", append(args, "fwmark", "0x02000000/0x03000000", "prohibit")...)
 	return err
 }
 
 func (s *steering) deliveryRule() *netlink.Rule {
 	r := netlink.NewRule()
-	r.IifName = s.bridge
+	if !s.useIPTables {
+		r.IifName = s.bridge
+	}
 	r.Family = unix.AF_INET
 	r.Table = deliveryTable
 	r.Priority = deliveryPriority
@@ -158,10 +180,11 @@ func (s *steering) routing(route netlink.Route) (routingState, error) {
 		return state, err
 	}
 	state.route = len(routes) != 0
+	iif := s.deliveryRule().IifName
 	for _, r := range rules {
 		if r.Priority == deliveryPriority+1 {
 			details, e := runNetworkTool("", "ip", "-4", "rule", "show", "priority", strconv.Itoa(r.Priority))
-			if e != nil || state.guard || r.IifName != s.bridge || r.Mark != 0x02000000 || r.Mask != 0x03000000 || !strings.HasSuffix(strings.TrimSpace(details), "prohibit") {
+			if e != nil || state.guard || r.IifName != iif || r.Mark != 0x02000000 || r.Mask != 0x03000000 || !strings.HasSuffix(strings.TrimSpace(details), "prohibit") {
 				return state, fmt.Errorf("delivery fallback rule conflict")
 			}
 			state.guard = true
@@ -170,7 +193,7 @@ func (s *steering) routing(route netlink.Route) (routingState, error) {
 		if r.Priority != deliveryPriority && r.Table != deliveryTable && (r.Mark < 0 || r.Mask&deliveryMask == 0) {
 			continue
 		}
-		if state.rule || r.Priority != deliveryPriority || r.Table != deliveryTable || r.Mask != deliveryMask || r.Mark != intercepted || r.Invert || r.IifName != s.bridge || r.OifName != "" || r.Src != nil || r.Dst != nil {
+		if state.rule || r.Priority != deliveryPriority || r.Table != deliveryTable || r.Mask != deliveryMask || r.Mark != intercepted || r.Invert || r.IifName != iif || r.OifName != "" || r.Src != nil || r.Dst != nil {
 			return state, fmt.Errorf("delivery mark, priority or routing table conflict: %s", r.String())
 		}
 		state.rule = true
@@ -179,7 +202,7 @@ func (s *steering) routing(route netlink.Route) (routingState, error) {
 }
 
 // Refuse to overwrite foreign tables, policy rules or routes. On restart the
-// two static tables are replaced in one nft commit.
+// IPv4 table and any owned legacy bridge table change in one nft commit.
 func (s *steering) install() error {
 	if !linkName.MatchString(s.bridge) || s.port == 53 {
 		return fmt.Errorf("invalid bridge or reserved delivery port")
@@ -211,7 +234,16 @@ func (s *steering) owned() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if string(value) != s.bridge {
+	if string(value) == "iptables:"+s.bridge {
+		if s.port == 0 {
+			s.useIPTables = true
+		}
+		if !s.useIPTables {
+			return false, fmt.Errorf("drain and disable selective delivery before switching backend")
+		}
+		return true, nil
+	}
+	if string(value) != s.bridge || s.useIPTables {
 		return false, fmt.Errorf("selective delivery bridge ownership mismatch")
 	}
 	return true, nil
@@ -220,7 +252,11 @@ func (s *steering) owned() (bool, error) {
 // CleanupDisabled handles a restart that disables the entire ACL plugin.
 // A node that never enabled delivery must not require nft or policy routing.
 func CleanupDisabled(db store.DbStore, bridge string) error {
-	return (&Manager{store: db}).disableSteering(bridge)
+	m := &Manager{store: db}
+	if err := m.disableSteering(bridge); err != nil {
+		return err
+	}
+	return m.configureControl(bridge, 0, 0)
 }
 
 func (m *Manager) disableSteering(bridge string) error {
@@ -284,7 +320,11 @@ func (s *steering) installRules(batch string, recovering bool) error {
 	// Journal ownership before the first routing change. A crash before
 	// nft commits otherwise leaves no evidence that these routes are ours.
 	if s.db != nil {
-		if err := s.db.StoreRaw(steeringOwnerKey, []byte(s.bridge)); err != nil {
+		owner := s.bridge
+		if s.useIPTables {
+			owner = "iptables:" + owner
+		}
+		if err := s.db.StoreRaw(steeringOwnerKey, []byte(owner)); err != nil {
 			return err
 		}
 	}
@@ -361,14 +401,16 @@ func (s *steering) close() error {
 	return nil
 }
 
-func (s *steering) monitor(stop <-chan struct{}) {
+func (m *Manager) monitorSteering() {
+	s := m.steering
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			s.healthy.Store(s.probe())
-		case <-stop:
+			portsReady := m.reconcileDeliveryPorts()
+			s.healthy.Store(portsReady && s.probe())
+		case <-m.grantStop:
 			return
 		}
 	}
@@ -376,10 +418,10 @@ func (s *steering) monitor(stop <-chan struct{}) {
 
 // ss -H -4 -lnt prints state, queues, local endpoint, then peer.
 // The peer wildcard says nothing about the actual bind address.
-func transparentListener(out string, port uint16) bool {
+func transparentListener(out, endpoint string) bool {
 	fields := strings.Fields(out)
 	return len(fields) >= 5 && fields[0] == "LISTEN" && strings.Count(out, "LISTEN") == 1 &&
-		fields[3] == "0.0.0.0:"+strconv.Itoa(int(port)) && strings.Contains(out, "transparent")
+		fields[3] == endpoint && strings.Contains(out, "transparent")
 }
 
 // Admission reads the last sample without invoking external tools;
@@ -389,17 +431,29 @@ func (s *steering) probe() bool {
 	if err != nil || uint32(link.Attrs().Index) != s.ifIndex {
 		return false
 	}
+	endpoint := s.target()
+	if s.bridgeOnly {
+		if !bridgeAddress(link, s.gateway) {
+			return false
+		}
+		guard, err := runNetworkTool("", "nft", "-n", "-s", "list", "chain", "ip", "sd_control", "input")
+		if err != nil || !strings.Contains(guard, fmt.Sprintf("ip daddr %s tcp dport %d counter drop", s.gateway, s.port)) {
+			return false
+		}
+	} else {
+		endpoint = "0.0.0.0" + endpoint
+	}
 	// A normal listening socket is not an IP_TRANSPARENT endpoint.
 	out, err := runNetworkTool("", "ss", "-H", "-4", "-lnt", "--inet-sockopt", "sport", "=", fmt.Sprintf(":%d", s.port))
-	if err != nil || !transparentListener(out, s.port) {
+	if err != nil || !transparentListener(out, endpoint) {
 		return false
 	}
 	pre, err := runNetworkTool("", "nft", "list", "chain", "ip", "sd_delivery", "pre")
-	if err != nil || !strings.Contains(pre, fmt.Sprintf("tproxy to :%d ", s.port)) {
+	if err != nil || !strings.Contains(pre, "tproxy to "+s.target()+" ") {
 		return false
 	}
-	_, err = runNetworkTool("", "nft", "list", "chain", "bridge", "sd_delivery", "lateral")
-	if err != nil {
+	forward, err := runNetworkTool("", "nft", "list", "chain", "ip", "sd_delivery", "forward")
+	if err != nil || !strings.Contains(forward, fmt.Sprintf("oifname %q", s.bridge)) {
 		return false
 	}
 	route, err := deliveryRoute()
